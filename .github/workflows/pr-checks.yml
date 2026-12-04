@@ -1,5 +1,7 @@
 # Required on every PR into main, in every repo (org ruleset "Protect main
-# branch", rule "workflows"). A leaked secret fails the PR; dependency
+# branch", rule "workflows"). Repos also call it for PRs into other branches
+# (dev, feature branches) from their own .github/workflows/checks.yml, so every
+# PR gets checks whatever its base. A leaked secret fails the PR; dependency
 # findings (Trivy, govulncheck) are reported only, so old findings don't block
 # promotion.
 #
@@ -12,6 +14,8 @@ name: PR checks
 on:
   pull_request:
     branches: [main]
+  # Called by each repo's checks.yml on PRs into any branch but main.
+  workflow_call:
 
 permissions:
   contents: read
