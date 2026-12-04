@@ -14,8 +14,17 @@ name: PR checks
 on:
   pull_request:
     branches: [main]
-  # Called by each repo's checks.yml on PRs into any branch but main.
+  # Called by each repo's checks.yml on PRs into any branch but main. A called
+  # workflow sees the caller's github.event, so the PR shas come through; the
+  # inputs are a fallback for a caller that is not a pull_request event.
   workflow_call:
+    inputs:
+      base_sha:
+        type: string
+        required: false
+      head_sha:
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -53,9 +62,11 @@ jobs:
           curl -sSfL -o "$RUNNER_TEMP/gitleaks.toml" https://raw.githubusercontent.com/inference-sh/.github/main/gitleaks.toml
       - name: Scan the PR's commits
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || inputs.head_sha }}
         run: |
+          # Without both shas the range would be ".." (the whole history): stop.
+          [ -n "$BASE" ] && [ -n "$HEAD" ] || { echo "::error::no PR base/head sha"; exit 1; }
           "$RUNNER_TEMP/gitleaks" git . --config "$RUNNER_TEMP/gitleaks.toml" \
             --log-opts="$BASE..$HEAD" --redact --no-banner --verbose --exit-code 1
 
