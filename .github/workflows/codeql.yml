@@ -1,0 +1,127 @@
+# The org's CodeQL. Each repo calls it from its own .github/workflows/codeql.yml.
+# On a PR it analyzes only the languages the PR touched. Pushes to main, the
+# weekly run and manual runs analyze every language. Runs on ci-1 through
+# CI_POOL. INF-1524: an api PR used to start 4 CodeQL VMs; a Go-only PR now
+# starts 1.
+#
+# Caller (the whole per-repo config):
+#   name: CodeQL
+#   on:
+#     pull_request: {branches: [dev, main]}
+#     push: {branches: [main]}
+#     schedule: [{cron: "0 2 * * 0"}]
+#     workflow_dispatch:
+#   permissions: {contents: read}
+#   jobs:
+#     codeql:
+#       uses: inference-sh/.github/.github/workflows/codeql.yml@main
+#       permissions: {actions: read, contents: read, packages: read, pull-requests: read, security-events: write}
+#       with:
+#         languages: go javascript-typescript python actions
+name: codeql
+
+on:
+  workflow_call:
+    inputs:
+      languages:
+        description: "Space-separated CodeQL languages: go, javascript-typescript, python, actions. Go is built with autobuild; the others need no build."
+        type: string
+        required: true
+      go-version-file:
+        description: "go.mod for the Go toolchain. Empty: latest stable Go."
+        type: string
+        default: go.mod
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The languages to analyze, from the PR's changed files (the API, no
+  # checkout). Not a PR, or this workflow changed: all of them.
+  languages:
+    runs-on: ${{ fromJSON(vars.CI_POOL || '"ubuntu-latest"') }}
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LANGS: ${{ inputs.languages }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          want=" $LANGS "
+          if [ "$EVENT" = pull_request ]; then
+            files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename')
+            if printf '%s\n' "$files" | grep -qE '^\.github/workflows/codeql\.yml$'; then
+              picked=$LANGS
+            else
+              picked=""
+              has() { printf '%s\n' "$files" | grep -qE "$1"; }
+              has '\.go$|(^|/)go\.(mod|sum)$' && picked="$picked go"
+              has '\.(js|jsx|mjs|cjs|ts|tsx|mts|cts|vue|svelte|html?)$|(^|/)package\.json$' && picked="$picked javascript-typescript"
+              has '\.py$|(^|/)(pyproject\.toml|requirements[^/]*\.txt|setup\.(py|cfg))$' && picked="$picked python"
+              has '^\.github/(workflows|actions)/|(^|/)action\.ya?ml$' && picked="$picked actions"
+            fi
+          else
+            picked=$LANGS
+          fi
+          m=$(for l in $picked; do case "$want" in *" $l "*) echo "$l";; esac; done |
+            jq -Rnc '[inputs | select(. != "") | {language: ., "build-mode": (if . == "go" then "autobuild" else "none" end)}]')
+          echo "picked: $m"
+          echo "matrix=$m" >> "$GITHUB_OUTPUT"
+
+  analyze:
+    needs: languages
+    if: needs.languages.outputs.matrix != '[]'
+    name: Analyze (${{ matrix.language }})
+    runs-on: ${{ fromJSON(vars.CI_POOL || '"ubuntu-latest"') }}
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.languages.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go (go.mod)
+        if: matrix.language == 'go' && inputs.go-version-file != ''
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: ${{ inputs.go-version-file }}
+          cache: false
+
+      - name: Set up Go (stable)
+        if: matrix.language == 'go' && inputs.go-version-file == ''
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: stable
+          cache: false
+
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - if: matrix.build-mode == 'autobuild'
+        uses: github/codeql-action/autobuild@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"
