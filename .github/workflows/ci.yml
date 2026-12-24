@@ -1,0 +1,322 @@
+# The org's one CI for PRs into dev and for the dev merge queue. Each repo
+# calls it from its own .github/workflows/ci.yml, from a job named `ci`, so
+# every repo has the same required checks:
+#   ci / test    generate, then the repo's tests
+#   ci / checks  Trivy (HIGH/CRITICAL), secret scans, and no generated file
+#                tracked in git
+# On a PR it also posts each generated output's change as a neutral check
+# run "generated: <label>", for reviewers (people and the reviewer bot).
+#
+# Rules it enforces:
+# - Generated files are never committed: `generate` writes them, `generated`
+#   lists them, and ci / checks fails if one is tracked.
+# - The merge queue runs ci / test on the PR applied to the latest dev, so
+#   real clashes (migrations included) fail there, not in a rebase.
+#
+# Caller (the whole per-repo config):
+#   on:
+#     pull_request: {branches: [dev]}
+#     merge_group:
+#   permissions: {contents: read, checks: write}
+#   jobs:
+#     ci:
+#       uses: inference-sh/.github/.github/workflows/ci.yml@main
+#       with:
+#         setup: go
+#         generate: ./scripts/generate.sh
+#         generated: |
+#           internal/opgraph/facts.json
+#         diffs: |
+#           route access: docs/route-access.md
+#         test: go test -timeout 30m ./...
+name: ci
+
+on:
+  workflow_call:
+    inputs:
+      setup:
+        description: "Toolchain: go (version from go.mod), node (corepack + node-version), or none."
+        type: string
+        default: none
+      node-version:
+        type: string
+        default: "24"
+      generate:
+        description: "Command that writes every generated file. Runs before test, and at base and head for diffs."
+        type: string
+        default: ""
+      generated:
+        description: "Newline-separated generated paths: never tracked in git (ci / checks fails if one is)."
+        type: string
+        default: ""
+      diffs:
+        description: "Newline-separated 'label: path [path...]': each becomes the check run 'generated: <label>' on a PR."
+        type: string
+        default: ""
+      siblings:
+        description: "Newline-separated owner/repo checked out next to the repo (../<name>, dev branch), for generators that read them. Needs the app-id/app-key secrets."
+        type: string
+        default: ""
+      test:
+        description: "The repo's test command."
+        type: string
+        required: true
+    secrets:
+      app-id:
+        required: false
+      app-key:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  TESTCONTAINERS_RYUK_RECONNECTION_TIMEOUT: 10m
+
+jobs:
+  test:
+    runs-on: ${{ fromJSON(vars.CI_SELF_HOSTED == 'true' && vars.CI_POOL || '"ubuntu-latest"') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: repo
+      - id: siblings
+        if: inputs.siblings != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-key }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+      - name: Check out siblings
+        if: inputs.siblings != ''
+        env:
+          SIBLINGS: ${{ inputs.siblings }}
+          TOKEN: ${{ steps.siblings.outputs.token }}
+        run: |
+          for r in $SIBLINGS; do
+            git clone -q --depth 1 --branch dev "https://x-access-token:${TOKEN}@github.com/$r.git" "${r#*/}"
+            git -C "${r#*/}" remote set-url origin "https://github.com/$r.git"
+          done
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        if: inputs.setup == 'go'
+        with:
+          go-version-file: repo/go.mod
+          cache: false
+      - if: inputs.setup == 'node'
+        run: corepack enable
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: inputs.setup == 'node'
+        with:
+          node-version: ${{ inputs.node-version }}
+      - name: Generate
+        if: inputs.generate != ''
+        working-directory: repo
+        env:
+          GENERATE: ${{ inputs.generate }}
+        run: bash -ec "$GENERATE"
+      - name: Test
+        working-directory: repo
+        env:
+          TEST: ${{ inputs.test }}
+        run: bash -ec "$TEST"
+
+  trivy:
+    runs-on: ${{ fromJSON(vars.CI_SELF_HOSTED == 'true' && vars.CI_POOL || '"ubuntu-latest"') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          exit-code: 1
+          format: table
+
+  # Every commit of the PR (or of the queue group), so a secret added and
+  # removed again is still caught.
+  gitleaks:
+    runs-on: ubuntu-latest
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gl.tgz" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gl.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/gl.tgz" -C "$RUNNER_TEMP" gitleaks
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.toml" https://raw.githubusercontent.com/inference-sh/.github/main/gitleaks.toml
+      - name: Scan the commits
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: |
+          [ -n "$BASE" ] && [ -n "$HEAD" ] || { echo "::error::no base/head sha (pull_request or merge_group only)"; exit 1; }
+          "$RUNNER_TEMP/gitleaks" git . --config "$RUNNER_TEMP/gitleaks.toml" \
+            --log-opts="$BASE..$HEAD" --redact --no-banner --verbose --exit-code 1
+
+  generated-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: No generated file is tracked
+        env:
+          GENERATED: ${{ inputs.generated }}
+        run: |
+          [ -n "$GENERATED" ] || { echo "No generated paths declared."; exit 0; }
+          tracked=$(printf '%s\n' "$GENERATED" | sed '/^[[:space:]]*$/d' | xargs git ls-files --)
+          if [ -n "$tracked" ]; then
+            echo "::error::generated files are tracked in git (CI writes them; add them to .gitignore and git rm --cached):"
+            printf '%s\n' "$tracked"
+            exit 1
+          fi
+
+  # The required check: Trivy, both secret scans and the generated guard.
+  checks:
+    if: always()
+    needs: [trivy, gitleaks, generated-guard]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "$RESULTS"
+          [ "$(echo "$RESULTS" | jq -r 'all(. == "success")')" = true ] || { echo "::error::a check failed"; exit 1; }
+
+  # Go vulnerabilities the code can reach. Report only.
+  govulncheck:
+    runs-on: ubuntu-latest
+    env:
+      GOVULNCHECK_VERSION: v1.9.0
+      GOTOOLCHAIN: auto
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: mods
+        run: |
+          mods=$(git ls-files | grep -E '(^|/)go\.mod$' | grep -vE '(^|/)(vendor|testdata)/' | xargs -r -n1 dirname | sort -u | tr '\n' ' ')
+          echo "dirs=$mods" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        if: steps.mods.outputs.dirs != ''
+        with:
+          go-version: stable
+          cache: false
+      - if: steps.mods.outputs.dirs != ''
+        env:
+          DIRS: ${{ steps.mods.outputs.dirs }}
+        run: |
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          gvc="$(go env GOPATH)/bin/govulncheck"
+          for d in $DIRS; do
+            rc=0; (cd "$d" && "$gvc" ./...) > "$RUNNER_TEMP/out.txt" 2>&1 || rc=$?
+            cat "$RUNNER_TEMP/out.txt"
+            case $rc in
+              0) echo "- \`$d\`: no reachable vulnerabilities" >> "$GITHUB_STEP_SUMMARY" ;;
+              3) echo "::warning title=govulncheck::$d: reachable Go vulnerabilities (see the log)"
+                 echo "- \`$d\`: **reachable vulnerabilities**" >> "$GITHUB_STEP_SUMMARY" ;;
+              *) echo "::warning title=govulncheck::$d: govulncheck failed (exit $rc)" ;;
+            esac
+          done
+
+  # PR only: each declared output at base and head, the difference posted as
+  # the neutral check run "generated: <label>".
+  diffs:
+    if: github.event_name == 'pull_request' && inputs.diffs != '' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ fromJSON(vars.CI_SELF_HOSTED == 'true' && vars.CI_POOL || '"ubuntu-latest"') }}
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: head/repo
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base/repo
+      - id: siblings
+        if: inputs.siblings != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-key }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+      - name: Check out siblings
+        if: inputs.siblings != ''
+        env:
+          SIBLINGS: ${{ inputs.siblings }}
+          TOKEN: ${{ steps.siblings.outputs.token }}
+        run: |
+          for side in head base; do
+            for r in $SIBLINGS; do
+              git clone -q --depth 1 --branch dev "https://x-access-token:${TOKEN}@github.com/$r.git" "$side/${r#*/}"
+              git -C "$side/${r#*/}" remote set-url origin "https://github.com/$r.git"
+            done
+          done
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        if: inputs.setup == 'go'
+        with:
+          go-version-file: head/repo/go.mod
+          cache: false
+      - if: inputs.setup == 'node'
+        run: corepack enable
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: inputs.setup == 'node'
+        with:
+          node-version: ${{ inputs.node-version }}
+      - name: Generate (head)
+        working-directory: head/repo
+        env:
+          GENERATE: ${{ inputs.generate }}
+        run: bash -ec "$GENERATE"
+      - name: Generate (base)
+        working-directory: base/repo
+        env:
+          GENERATE: ${{ inputs.generate }}
+        run: bash -ec "$GENERATE"
+      - name: Post the check runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DIFFS: ${{ inputs.diffs }}
+        run: |
+          printf '%s\n' "$DIFFS" | sed '/^[[:space:]]*$/d' | while IFS= read -r line; do
+            label=${line%%:*}; paths=${line#*:}
+            out="$RUNNER_TEMP/diff.txt"; : > "$out"
+            for p in $paths; do
+              rc=0
+              diff -u --label "base ($BASE_REF) $p" --label "head $p" "base/repo/$p" "head/repo/$p" >> "$out" || rc=$?
+              [ "$rc" -le 1 ] || { echo "::error::$p: missing at base or head after generate"; exit 1; }
+            done
+            if [ -s "$out" ]; then
+              title="$label: $(grep -c '^[-+][^-+]' "$out" || true) lines changed"
+              text=$(printf '```diff\n%s\n```' "$(head -c 60000 "$out")")
+              [ "$(wc -c < "$out")" -le 60000 ] || text="$text
+          (truncated: the full diff is in the job summary)"
+            else
+              title="$label: no change"
+              text="Same at base and head: $paths"
+            fi
+            { echo "### $title"; echo '```diff'; cat "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            jq -n --arg name "generated: $label" --arg sha "$HEAD_SHA" --arg title "$title" --arg text "$text" --arg paths "$paths" \
+              '{name: $name, head_sha: $sha, status: "completed", conclusion: "neutral",
+                output: {title: $title, summary: ("Generated at the PR base and head:" + $paths), text: $text}}' |
+              gh api -X POST "repos/$REPO/check-runs" --input - --jq .html_url
+          done
