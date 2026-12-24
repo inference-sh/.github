@@ -4,8 +4,10 @@
 #   ci / test    generate, then the repo's tests
 #   ci / checks  Trivy (HIGH/CRITICAL), secret scans, and no generated file
 #                tracked in git
-# On a PR it also posts each generated output's change as a neutral check
-# run "generated: <label>", for reviewers (people and the reviewer bot).
+# On a PR, ci / test also posts each generated output's change as a
+# neutral check run "generated: <label>", for reviewers (people and the
+# reviewer bot). Callers declare no concurrency of their own for it: ci /
+# test has the group ci-test-<workflow>-<PR or ref>.
 #
 # Rules it enforces:
 # - Generated files are never committed: `generate` writes them, `generated`
@@ -74,13 +76,31 @@ env:
   TESTCONTAINERS_RYUK_RECONNECTION_TIMEOUT: 10m
 
 jobs:
+  # Generate, test, and on a PR post each declared output's change at base
+  # and head as the neutral check run "generated: <label>": one VM, head
+  # generated once for both. A new push cancels the PR's run in progress;
+  # merge-queue groups and pushes never cancel.
   test:
     runs-on: ${{ fromJSON(vars.CI_SELF_HOSTED == 'true' && vars.CI_POOL || '"ubuntu-latest"') }}
+    concurrency:
+      group: ci-test-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+      checks: write
+    env:
+      DIFFS_ON: ${{ github.event_name == 'pull_request' && inputs.diffs != '' && github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          path: repo
+          path: head/repo
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.DIFFS_ON == 'true'
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base/repo
       - id: siblings
         if: inputs.siblings != ''
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -95,14 +115,17 @@ jobs:
           SIBLINGS: ${{ inputs.siblings }}
           TOKEN: ${{ steps.siblings.outputs.token }}
         run: |
-          for r in $SIBLINGS; do
-            git clone -q --depth 1 --branch dev "https://x-access-token:${TOKEN}@github.com/$r.git" "${r#*/}"
-            git -C "${r#*/}" remote set-url origin "https://github.com/$r.git"
+          sides=head; [ "$DIFFS_ON" != true ] || sides="head base"
+          for side in $sides; do
+            for r in $SIBLINGS; do
+              git clone -q --depth 1 --branch dev "https://x-access-token:${TOKEN}@github.com/$r.git" "$side/${r#*/}"
+              git -C "$side/${r#*/}" remote set-url origin "https://github.com/$r.git"
+            done
           done
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         if: inputs.setup == 'go'
         with:
-          go-version-file: repo/go.mod
+          go-version-file: head/repo/go.mod
           cache: false
       - if: inputs.setup == 'node'
         run: corepack enable
@@ -112,18 +135,62 @@ jobs:
           node-version: ${{ inputs.node-version }}
       - name: Generate
         if: inputs.generate != ''
-        working-directory: repo
+        working-directory: head/repo
         env:
           GENERATE: ${{ inputs.generate }}
         run: bash -ec "$GENERATE"
       - name: Test
-        working-directory: repo
+        working-directory: head/repo
         env:
           TEST: ${{ inputs.test }}
         run: bash -ec "$TEST"
+      # The generated check runs are for review only: their failure (e.g. a
+      # base from before the repo's generator existed) never fails ci / test.
+      - name: Generate (base)
+        if: env.DIFFS_ON == 'true'
+        continue-on-error: true
+        id: base
+        working-directory: base/repo
+        env:
+          GENERATE: ${{ inputs.generate }}
+        run: bash -ec "$GENERATE"
+      - name: Post the generated check runs
+        if: env.DIFFS_ON == 'true' && steps.base.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DIFFS: ${{ inputs.diffs }}
+        run: |
+          printf '%s\n' "$DIFFS" | sed '/^[[:space:]]*$/d' | while IFS= read -r line; do
+            label=${line%%:*}; paths=${line#*:}
+            out="$RUNNER_TEMP/diff.txt"; : > "$out"
+            for p in $paths; do
+              rc=0
+              diff -u --label "base ($BASE_REF) $p" --label "head $p" "base/repo/$p" "head/repo/$p" >> "$out" || rc=$?
+              [ "$rc" -le 1 ] || { echo "::error::$p: missing at base or head after generate"; exit 1; }
+            done
+            if [ -s "$out" ]; then
+              title="$label: $(grep -c '^[-+][^-+]' "$out" || true) lines changed"
+              text=$(printf '```diff\n%s\n```' "$(head -c 60000 "$out")")
+              [ "$(wc -c < "$out")" -le 60000 ] || text="$text
+          (truncated: the full diff is in the job summary)"
+            else
+              title="$label: no change"
+              text="Same at base and head: $paths"
+            fi
+            { echo "### $title"; echo '```diff'; cat "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            jq -n --arg name "generated: $label" --arg sha "$HEAD_SHA" --arg title "$title" --arg text "$text" --arg paths "$paths" \
+              '{name: $name, head_sha: $sha, status: "completed", conclusion: "neutral",
+                output: {title: $title, summary: ("Generated at the PR base and head:" + $paths), text: $text}}' |
+              gh api -X POST "repos/$REPO/check-runs" --input - --jq .html_url
+          done
 
+  # 0.6 min: on GitHub's runners, not a ci-1 slot.
   trivy:
-    runs-on: ${{ fromJSON(vars.CI_SELF_HOSTED == 'true' && vars.CI_POOL || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -157,10 +224,10 @@ jobs:
           curl -sSfL -o "$RUNNER_TEMP/gitleaks.toml" https://raw.githubusercontent.com/inference-sh/.github/main/gitleaks.toml
       - name: Scan the commits
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.event.after }}
         run: |
-          [ -n "$BASE" ] && [ -n "$HEAD" ] || { echo "::error::no base/head sha (pull_request or merge_group only)"; exit 1; }
+          [ -n "$BASE" ] && [ -n "$HEAD" ] || { echo "::error::no base/head sha (pull_request, merge_group or push)"; exit 1; }
           "$RUNNER_TEMP/gitleaks" git . --config "$RUNNER_TEMP/gitleaks.toml" \
             --log-opts="$BASE..$HEAD" --redact --no-banner --verbose --exit-code 1
 
@@ -228,95 +295,4 @@ jobs:
                  echo "- \`$d\`: **reachable vulnerabilities**" >> "$GITHUB_STEP_SUMMARY" ;;
               *) echo "::warning title=govulncheck::$d: govulncheck failed (exit $rc)" ;;
             esac
-          done
-
-  # PR only: each declared output at base and head, the difference posted as
-  # the neutral check run "generated: <label>".
-  diffs:
-    if: github.event_name == 'pull_request' && inputs.diffs != '' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ fromJSON(vars.CI_SELF_HOSTED == 'true' && vars.CI_POOL || '"ubuntu-latest"') }}
-    permissions:
-      contents: read
-      checks: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          path: head/repo
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: base/repo
-      - id: siblings
-        if: inputs.siblings != ''
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          app-id: ${{ secrets.app-id }}
-          private-key: ${{ secrets.app-key }}
-          owner: ${{ github.repository_owner }}
-          permission-contents: read
-      - name: Check out siblings
-        if: inputs.siblings != ''
-        env:
-          SIBLINGS: ${{ inputs.siblings }}
-          TOKEN: ${{ steps.siblings.outputs.token }}
-        run: |
-          for side in head base; do
-            for r in $SIBLINGS; do
-              git clone -q --depth 1 --branch dev "https://x-access-token:${TOKEN}@github.com/$r.git" "$side/${r#*/}"
-              git -C "$side/${r#*/}" remote set-url origin "https://github.com/$r.git"
-            done
-          done
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        if: inputs.setup == 'go'
-        with:
-          go-version-file: head/repo/go.mod
-          cache: false
-      - if: inputs.setup == 'node'
-        run: corepack enable
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: inputs.setup == 'node'
-        with:
-          node-version: ${{ inputs.node-version }}
-      - name: Generate (head)
-        working-directory: head/repo
-        env:
-          GENERATE: ${{ inputs.generate }}
-        run: bash -ec "$GENERATE"
-      - name: Generate (base)
-        working-directory: base/repo
-        env:
-          GENERATE: ${{ inputs.generate }}
-        run: bash -ec "$GENERATE"
-      - name: Post the check runs
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          DIFFS: ${{ inputs.diffs }}
-        run: |
-          printf '%s\n' "$DIFFS" | sed '/^[[:space:]]*$/d' | while IFS= read -r line; do
-            label=${line%%:*}; paths=${line#*:}
-            out="$RUNNER_TEMP/diff.txt"; : > "$out"
-            for p in $paths; do
-              rc=0
-              diff -u --label "base ($BASE_REF) $p" --label "head $p" "base/repo/$p" "head/repo/$p" >> "$out" || rc=$?
-              [ "$rc" -le 1 ] || { echo "::error::$p: missing at base or head after generate"; exit 1; }
-            done
-            if [ -s "$out" ]; then
-              title="$label: $(grep -c '^[-+][^-+]' "$out" || true) lines changed"
-              text=$(printf '```diff\n%s\n```' "$(head -c 60000 "$out")")
-              [ "$(wc -c < "$out")" -le 60000 ] || text="$text
-          (truncated: the full diff is in the job summary)"
-            else
-              title="$label: no change"
-              text="Same at base and head: $paths"
-            fi
-            { echo "### $title"; echo '```diff'; cat "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-            jq -n --arg name "generated: $label" --arg sha "$HEAD_SHA" --arg title "$title" --arg text "$text" --arg paths "$paths" \
-              '{name: $name, head_sha: $sha, status: "completed", conclusion: "neutral",
-                output: {title: $title, summary: ("Generated at the PR base and head:" + $paths), text: $text}}' |
-              gh api -X POST "repos/$REPO/check-runs" --input - --jq .html_url
           done
