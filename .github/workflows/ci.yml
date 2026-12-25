@@ -56,13 +56,17 @@ on:
         type: string
         default: ""
       siblings:
-        description: "Newline-separated owner/repo checked out next to the repo (../<name>, dev branch), for generators that read them. Needs the app-id/app-key secrets."
+        description: "Newline-separated owner/repo checked out next to the repo (../<name>, dev branch), for generators that read them. Public repos are cloned without a token; set private-siblings for private ones."
         type: string
         default: ""
       test:
         description: "The repo's test command."
         type: string
         required: true
+      private-siblings:
+        description: "The siblings are private: clone them with a token from the app-id/app-key secrets (which Dependabot PRs only get as Dependabot secrets)."
+        type: boolean
+        default: false
     secrets:
       app-id:
         required: false
@@ -102,7 +106,7 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
           path: base/repo
       - id: siblings
-        if: inputs.siblings != ''
+        if: inputs.siblings != '' && inputs.private-siblings
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.app-id }}
@@ -118,7 +122,9 @@ jobs:
           sides=head; [ "$DIFFS_ON" != true ] || sides="head base"
           for side in $sides; do
             for r in $SIBLINGS; do
-              git clone -q --depth 1 --branch dev "https://x-access-token:${TOKEN}@github.com/$r.git" "$side/${r#*/}"
+              url="https://github.com/$r.git"
+              [ -z "$TOKEN" ] || url="https://x-access-token:${TOKEN}@github.com/$r.git"
+              git clone -q --depth 1 --branch dev "$url" "$side/${r#*/}"
               git -C "$side/${r#*/}" remote set-url origin "https://github.com/$r.git"
             done
           done
