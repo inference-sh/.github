@@ -40,3 +40,15 @@ regexes = [
   '''(?i)^(test|fake|mock|dummy)''',
   '''^dGVzd''',
 ]
+
+# Hostnames: generic-api-key reads a JSON array of hosts after an "api..."
+# key as a key assignment (connections directory: "api_hosts": [...]).
+# Matched against the secret only, and only a whole lowercase dotted
+# hostname, so a key on the same line is still reported.
+[[allowlists]]
+description = "bare hostnames"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = [
+  '''^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,24}$''',
+]
